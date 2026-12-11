@@ -1,0 +1,7 @@
+# ROS runs on Linux: a CRLF after "#!/usr/bin/env python3" breaks the nodes
+* text=auto eol=lf
+*.png binary
+*.mp3 binary
+*.wav binary
+*.bag binary
+*.db3 binary

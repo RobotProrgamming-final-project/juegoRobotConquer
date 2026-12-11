@@ -2,19 +2,64 @@
 """
 CYBER DRONE: OVERDRIVE - 8-BIT RETRO AERIAL EDITION
 You are a small purple floating drone battling in the skies.
+
+Game engine (rendering, entities and rules). It knows nothing about ROS:
+game_node.py drives it frame by frame and feeds it the commands that arrive
+through the /keyboard_control topic. Asset paths are relative to the current
+working directory, so the caller must chdir into the assets folder first.
 """
 
-import sys
 import os
 import math
 import random
 import pygame
 import numpy as np
 
-# Asegurar extracción de assets si no existen
-if not os.path.exists("assets_cache") or len(os.listdir("assets_cache")) < 20:
-    import extract_assets
-    extract_assets.extract_all()
+
+def ensure_assets():
+    """Cut the sprites out of the sheets the first time the game runs."""
+    if not os.path.exists("assets_cache") or len(os.listdir("assets_cache")) < 20:
+        from . import extract_assets
+        extract_assets.extract_all()
+
+
+# Commands accepted from the control node (std_msgs/String on /keyboard_control)
+MOVE_COMMANDS = ("RIGHT", "LEFT", "UP", "DOWN")
+ACTION_COMMANDS = ("SHOOT", "SHOOT_BACK", "DASH", "BEAM")
+MENU_COMMANDS = ("START", "PAUSE")
+ALL_COMMANDS = MOVE_COMMANDS + ACTION_COMMANDS + MENU_COMMANDS
+
+
+class CommandKeys:
+    """Looks like pygame.key.get_pressed() but is fed with ROS commands.
+
+    Player.update() asks keys[pygame.K_LEFT]; here that returns True while the
+    LEFT command is active, so the player code does not care where input comes from.
+    """
+
+    def __init__(self, active_commands=()):
+        self.active = set(active_commands)
+        self._by_key = {
+            pygame.K_RIGHT: "RIGHT",
+            pygame.K_LEFT: "LEFT",
+            pygame.K_UP: "UP",
+            pygame.K_DOWN: "DOWN",
+            pygame.K_SPACE: "SHOOT",
+            pygame.K_q: "SHOOT_BACK",
+            pygame.K_LSHIFT: "DASH",
+            pygame.K_e: "BEAM",
+        }
+
+    def __getitem__(self, key):
+        return self._by_key.get(key) in self.active
+
+
+# change_player_color parameter: 1 = red, 2 = purple (original sprite), 3 = blue
+PLAYER_COLORS = {
+    1: (255, 55, 75),
+    2: None,
+    3: (40, 130, 255),
+}
 
 # --- CONSTANTES DE CONFIGURACIÓN ---
 SCREEN_WIDTH = 1920
@@ -423,6 +468,7 @@ class AssetLoader:
     def __init__(self):
         self.cache = {}
         self.outline_cache = {}
+        self.tint_cache = {}
         self.fondos = []
         self._load_fondos()
 
@@ -471,6 +517,27 @@ class AssetLoader:
         if scale:
             img = pygame.transform.smoothscale(img, scale)
         self.cache[key] = img
+        return img
+
+    def get_tinted_image(self, name, scale, rgb):
+        """Same sprite with its coloured pixels repainted in rgb (greys and whites are kept)."""
+        if rgb is None:
+            return self.get_image(name, scale)
+        key = (name, scale, rgb)
+        if key in self.tint_cache:
+            return self.tint_cache[key]
+
+        img = self.get_image(name, scale).copy()
+        px = pygame.surfarray.pixels3d(img)
+        arr = px.astype(np.float32)
+        brightness = arr.max(axis=2)
+        saturation = (brightness - arr.min(axis=2)) / np.maximum(brightness, 1.0)
+        target = np.array(rgb, dtype=np.float32) / 255.0
+        # saturation 0 -> keep the grey; saturation 1 -> full target colour
+        mix = (1.0 - saturation)[..., None] + saturation[..., None] * target
+        px[:] = (brightness[..., None] * mix).astype(np.uint8)
+        del px  # unlock the surface
+        self.tint_cache[key] = img
         return img
 
     def get_outlined_image(self, name, scale=None, color=COLOR_ENEMY_OUTLINE, thickness=2):
@@ -1187,6 +1254,7 @@ class Player:
         self.beam_cooldown = 0
         self.invulnerable_timer = 0
         self.orbit_angle = 0
+        self.color = None  # RGB tint from change_player_color (None = original purple)
 
     @property
     def alive(self):
@@ -1417,18 +1485,19 @@ class Player:
         # Resplandor morado de alto contraste
         glow_size = 40 if self.level == 1 else (48 if self.level == 2 else 58)
         glow = pygame.Surface((glow_size * 2, glow_size * 2), pygame.SRCALPHA)
-        pygame.draw.circle(glow, (190, 80, 255, 75), (glow_size, glow_size), glow_size)
+        glow_rgb = self.color if self.color else (190, 80, 255)
+        pygame.draw.circle(glow, glow_rgb + (75,), (glow_size, glow_size), glow_size)
         surf.blit(glow, (int(self.x - glow_size), int(self.y - glow_size)))
 
         # Cargar sprite según evolución
         if self.level == 1:
             frame_idx = int(self.anim_time) % 4
             spr_name = "player_dash.png" if self.dash_timer > 0 else f"player_idle_{frame_idx}.png"
-            img = self.assets.get_image(spr_name, (52, 68))
+            img = self.assets.get_tinted_image(spr_name, (52, 68), self.color)
         elif self.level == 2:
-            img = self.assets.get_image("player_lv2.png", (78, 62))
+            img = self.assets.get_tinted_image("player_lv2.png", (78, 62), self.color)
         else:
-            img = self.assets.get_image("player_lv3.png", (94, 94))
+            img = self.assets.get_tinted_image("player_lv3.png", (94, 94), self.color)
             bit_img = self.assets.get_image("player_bit_cannon.png", (24, 24))
             bx1 = self.x + math.cos(self.orbit_angle) * 45
             by1 = self.y + math.sin(self.orbit_angle) * 45
@@ -1474,13 +1543,16 @@ class Player:
 
 # --- CLASE PRINCIPAL DEL JUEGO CON HUD DE ENERGÍA Y PAUSA ---
 class CyberDroneGame:
-    def __init__(self):
+    def __init__(self, window_size=(1280, 720)):
         pygame.init()
         pygame.display.set_caption(TITLE)
-        # Pantalla completa escalada y adaptada a la resolución del monitor (Sin estiramiento ni desbordes)
-        self.is_fullscreen = True
-        self.flags = pygame.FULLSCREEN | pygame.SCALED
-        self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), self.flags)
+        # The game always draws on a 1920x1080 canvas (self.screen); present() scales it
+        # to the real window, so it fits any monitor and control_node can keep the focus.
+        self.is_fullscreen = False
+        self.window_size = tuple(window_size)
+        self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
+        self.screen = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+        ensure_assets()
         # Reloj pygame.time.Clock para control de FPS suave y constante (Smooth FPS control)
         self.clock = pygame.time.Clock()
         self.target_fps = FPS
@@ -1500,6 +1572,13 @@ class CyberDroneGame:
         self.state = "WELCOME"
         self.score = 0
         self.high_score = 50000
+        self.quit_requested = False
+
+        # Filled in by game_node
+        self.can_start = True          # False while the player data has not arrived
+        self.player_info = None        # {"name", "username", "age"}
+        self.result_published = False  # shown on the final screen
+        self.player_color_id = 2
         self.current_level = 1
         self.enemies_killed = 0
         self.boss = None
@@ -1547,17 +1626,19 @@ class CyberDroneGame:
 
     def toggle_fullscreen(self):
         self.is_fullscreen = not self.is_fullscreen
-        self.flags = (pygame.FULLSCREEN if self.is_fullscreen else 0) | pygame.SCALED
-        self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), self.flags)
+        if self.is_fullscreen:
+            self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
 
     def change_difficulty(self, delta):
         self.difficulty_index = (self.difficulty_index + delta) % len(self.difficulties)
         self.audio.play('menu_beep')
 
     def get_pause_options(self):
+        # Difficulty is not here: it can only change in phase 1 (welcome screen)
         return [
             "CONTINUE MISSION",
-            f"DIFFICULTY: < {self.current_difficulty} >",
             "RESTART SECTOR",
             "MAIN MENU",
             "QUIT"
@@ -1581,6 +1662,8 @@ class CyberDroneGame:
 
     def reset_game(self):
         self.player = Player(self.assets)
+        self.player.color = PLAYER_COLORS[self.player_color_id]
+        self.result_published = False
         self.projectiles.clear()
         self.enemies.clear()
         self.items.clear()
@@ -1606,149 +1689,123 @@ class CyberDroneGame:
             self.boss = FinalBoss(self.assets, diff_cfg=self.get_difficulty_config())
         self.state = "PLAYING"
 
-    def run(self):
-        running = True
-        while running:
-            keys = pygame.key.get_pressed()
-            mouse_pressed = pygame.mouse.get_pressed()
+    # ------------------------------------------------------------------
+    # Public API used by game_node (one call per frame, no blocking loop)
+    # ------------------------------------------------------------------
+    def poll_window(self):
+        """Handle window events. Returns False when the game must close."""
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self.quit_requested = True
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
+                self.toggle_fullscreen()
+            elif event.type == pygame.VIDEORESIZE and not self.is_fullscreen:
+                self.window_size = (max(320, event.w), max(180, event.h))
+        return not self.quit_requested
 
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    running = False
+    def set_difficulty(self, name):
+        """Select a difficulty by name ("EASY", "MEDIUM", "HARD"...). Returns True if it exists."""
+        name = name.upper()
+        if name not in self.difficulties:
+            return False
+        self.difficulty_index = self.difficulties.index(name)
+        self.audio.play('menu_beep')
+        return True
 
-                elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_F11:
-                        self.toggle_fullscreen()
-                        continue
+    def set_player_color(self, color_id):
+        """1 = red, 2 = purple, 3 = blue. Returns True if the value is valid."""
+        if color_id not in PLAYER_COLORS:
+            return False
+        self.player_color_id = color_id
+        if self.player:
+            self.player.color = PLAYER_COLORS[color_id]
+        return True
 
-                    if self.state == "PLAYING":
-                        if event.key in (pygame.K_p, pygame.K_ESCAPE):
-                            self.state = "PAUSED"
-                            self.pause_selected = 0
-                            self.audio.play('menu_select')
-                            self.audio.pause_music()
+    def command(self, name):
+        """One-shot command (a key that has just been pressed), used by the menus."""
+        if self.state == "WELCOME":
+            if name == "LEFT":
+                self.change_difficulty(-1)
+            elif name == "RIGHT":
+                self.change_difficulty(1)
+            elif name == "START" and self.can_start:
+                self.audio.play('menu_select')
+                self.reset_game()
 
-                    elif self.state == "PAUSED":
-                        opts = self.get_pause_options()
-                        if event.key == pygame.K_UP:
-                            self.pause_selected = (self.pause_selected - 1) % len(opts)
-                            self.audio.play('menu_beep')
-                        elif event.key == pygame.K_DOWN:
-                            self.pause_selected = (self.pause_selected + 1) % len(opts)
-                            self.audio.play('menu_beep')
-                        elif event.key in (pygame.K_LEFT, pygame.K_a):
-                            if self.pause_selected == 1:
-                                self.change_difficulty(-1)
-                        elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                            if self.pause_selected == 1:
-                                self.change_difficulty(1)
-                        elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
-                            self.audio.play('menu_select')
-                            self._handle_pause_action()
-                        elif event.key in (pygame.K_p, pygame.K_ESCAPE):
-                            self.state = "PLAYING"
-                            self.audio.unpause_music()
+        elif self.state == "PLAYING":
+            if name == "PAUSE":
+                self.state = "PAUSED"
+                self.pause_selected = 0
+                self.audio.play('menu_select')
+                self.audio.pause_music()
 
-                    elif self.state == "WELCOME":
-                        if event.key == pygame.K_ESCAPE:
-                            running = False
-                        elif event.key in (pygame.K_LEFT, pygame.K_a):
-                            self.change_difficulty(-1)
-                        elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                            self.change_difficulty(1)
-                        elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
-                            self.audio.play('menu_select')
-                            self.reset_game()
-                        else:
-                            self.audio.play('menu_select')
-                            self.reset_game()
+        elif self.state == "PAUSED":
+            opts = self.get_pause_options()
+            if name == "UP":
+                self.pause_selected = (self.pause_selected - 1) % len(opts)
+                self.audio.play('menu_beep')
+            elif name == "DOWN":
+                self.pause_selected = (self.pause_selected + 1) % len(opts)
+                self.audio.play('menu_beep')
+            elif name == "START":
+                self.audio.play('menu_select')
+                self._handle_pause_action()
+            elif name == "PAUSE":
+                self.state = "PLAYING"
+                self.audio.unpause_music()
 
-                    elif self.state in ("GAME_OVER", "VICTORY"):
-                        if event.key in (pygame.K_r, pygame.K_RETURN, pygame.K_SPACE):
-                            self.audio.play('menu_select')
-                            self.reset_game()
-                        elif event.key == pygame.K_ESCAPE:
-                            self.state = "WELCOME"
-                            self.audio.play_music()
+        elif self.state in ("GAME_OVER", "VICTORY"):
+            if name == "START":
+                self.audio.play('menu_select')
+                self.state = "WELCOME"
+                self.audio.play_music()
 
-                elif event.type == pygame.MOUSEBUTTONDOWN:
-                    if self.state == "WELCOME":
-                        mx, my = event.pos
-                        # Clic en flechas del selector o en la tarjeta
-                        diff_box_y = int(SCREEN_HEIGHT * 0.60)
-                        left_arrow = pygame.Rect(SCREEN_WIDTH // 2 - 520 + 16, diff_box_y + 12, 54, 38)
-                        right_arrow = pygame.Rect(SCREEN_WIDTH // 2 + 520 - 70, diff_box_y + 12, 54, 38)
-                        diff_card = pygame.Rect(SCREEN_WIDTH // 2 - 400, diff_box_y, 800, 56)
-                        start_btn = pygame.Rect(SCREEN_WIDTH // 2 - 340, diff_box_y + 180 + 20, 680, 58)
+    def frame(self, keys):
+        """Update and draw one frame of whatever screen the game is in."""
+        mouse_pressed = (False, False, False)  # all input comes from control_node
 
-                        if left_arrow.collidepoint(mx, my):
-                            self.change_difficulty(-1)
-                        elif right_arrow.collidepoint(mx, my):
-                            self.change_difficulty(1)
-                        elif diff_card.collidepoint(mx, my):
-                            self.change_difficulty(1)
-                        elif start_btn.collidepoint(mx, my):
-                            self.audio.play('menu_select')
-                            self.reset_game()
-                        else:
-                            self.audio.play('menu_select')
-                            self.reset_game()
+        if self.state == "WELCOME":
+            self.update_welcome()
+            self.draw_welcome()
+        elif self.state == "PLAYING":
+            self.update_playing(keys, mouse_pressed)
+            self.draw_playing()
+        elif self.state == "PAUSED":
+            self.draw_playing()
+            self.draw_pause_menu()
+        elif self.state == "LEVEL_CLEAR":
+            self.update_level_clear()
+            self.draw_playing()
+            self.draw_level_clear()
+        elif self.state == "GAME_OVER":
+            self.draw_playing()
+            self.draw_game_over()
+        elif self.state == "VICTORY":
+            self.draw_playing()
+            self.draw_victory()
 
-                    elif self.state == "PAUSED":
-                        mx, my = event.pos
-                        opts = self.get_pause_options()
-                        for idx in range(len(opts)):
-                            rect = pygame.Rect(SCREEN_WIDTH // 2 - 400, (SCREEN_HEIGHT - 480) // 2 + 95 + idx * 58 - 6, 800, 46)
-                            if rect.collidepoint(mx, my):
-                                self.pause_selected = idx
-                                self.audio.play('menu_select')
-                                self._handle_pause_action()
+        self.present()
 
-                    elif self.state == "PLAYING":
-                        mx, my = event.pos
-                        pause_btn = pygame.Rect(30, 25 + 130, 140, 32)
-                        if pause_btn.collidepoint(mx, my):
-                            self.state = "PAUSED"
-                            self.pause_selected = 0
-                            self.audio.play('menu_select')
-                            self.audio.pause_music()
+    def present(self):
+        """Scale the 1920x1080 canvas to the real window and wait for the next frame."""
+        self.screen.blit(self.scanlines, (0, 0))
+        if self.window.get_size() == (SCREEN_WIDTH, SCREEN_HEIGHT):
+            self.window.blit(self.screen, (0, 0))
+        else:
+            pygame.transform.scale(self.screen, self.window.get_size(), self.window)
+        pygame.display.flip()
+        # Control suave de fotogramas por segundo (Smooth FPS Control con pygame.time.Clock)
+        self.dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
 
-            if self.state == "WELCOME":
-                self.update_welcome()
-                self.draw_welcome()
-            elif self.state == "PLAYING":
-                self.update_playing(keys, mouse_pressed)
-                self.draw_playing()
-            elif self.state == "PAUSED":
-                self.draw_playing()
-                self.draw_pause_menu()
-            elif self.state == "LEVEL_CLEAR":
-                self.update_level_clear()
-                self.draw_playing()
-                self.draw_level_clear()
-            elif self.state == "GAME_OVER":
-                self.draw_playing()
-                self.draw_game_over()
-            elif self.state == "VICTORY":
-                self.draw_playing()
-                self.draw_victory()
-
-            self.screen.blit(self.scanlines, (0, 0))
-            pygame.display.flip()
-            # Control suave de fotogramas por segundo (Smooth FPS Control con pygame.time.Clock)
-            self.dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
-
+    def close(self):
+        self.audio.stop_music()
         pygame.quit()
-        sys.exit()
 
     def _handle_pause_action(self):
         if self.pause_selected == 0:
             self.state = "PLAYING"
             self.audio.unpause_music()
         elif self.pause_selected == 1:
-            # Alternar dificultad desde el menú de pausa
-            self.change_difficulty(1)
-        elif self.pause_selected == 2:
             self.level_timer = 0
             self.enemies.clear()
             self.projectiles.clear()
@@ -1756,13 +1813,11 @@ class CyberDroneGame:
             self.player.energy = self.player.max_energy
             self.state = "PLAYING"
             self.audio.unpause_music()
-        elif self.pause_selected == 3:
+        elif self.pause_selected == 2:
             self.state = "WELCOME"
             self.audio.unpause_music()
-        elif self.pause_selected == 4:
-            self.audio.stop_music()
-            pygame.quit()
-            sys.exit()
+        elif self.pause_selected == 3:
+            self.quit_requested = True
 
     def update_welcome(self):
         self.bg_scroll_x = (self.bg_scroll_x + 0.6) % SCREEN_WIDTH
@@ -2235,15 +2290,15 @@ class CyberDroneGame:
                 sel_rect = pygame.Rect(px + 28, opt_y - 6, panel_w - 56, 46)
                 pygame.draw.rect(self.screen, (45, 20, 75), sel_rect, border_radius=8)
                 pygame.draw.rect(self.screen, COLOR_CYAN, sel_rect, 2, border_radius=8)
-                col = diff_cfg["color"] if idx == 1 else COLOR_CYAN
+                col = COLOR_CYAN
                 txt_surf = self.render_fitted_text(self.font_mid, f">> {opt_text}", col, max_width=panel_w - 80)
             else:
-                col = diff_cfg["color"] if idx == 1 else COLOR_WHITE
+                col = COLOR_WHITE
                 txt_surf = self.render_fitted_text(self.font_mid, f"   {opt_text}", col, max_width=panel_w - 80)
 
             self.screen.blit(txt_surf, (px + 45, opt_y))
 
-        hint = self.render_fitted_text(self.font_small, "[UP/DOWN] SELECT  |  [LEFT/RIGHT] DIFFICULTY  |  [ENTER] ACCEPT", (170, 180, 210), max_width=panel_w - 40)
+        hint = self.render_fitted_text(self.font_small, "[UP/DOWN] SELECT  |  [ENTER] ACCEPT  |  [P] RESUME", (170, 180, 210), max_width=panel_w - 40)
         self.screen.blit(hint, ((SCREEN_WIDTH - hint.get_width()) // 2, py + panel_h - 38))
 
     def draw_welcome(self):
@@ -2284,7 +2339,7 @@ class CyberDroneGame:
         pygame.draw.circle(glow, (190, 80, 255, 75), (glow_size, glow_size), glow_size)
         self.screen.blit(glow, (SCREEN_WIDTH // 2 - glow_size, int(drone_y - glow_size + 10)))
 
-        drone_spr = self.assets.get_image("p_idle_0.png", (72, 90))
+        drone_spr = self.assets.get_tinted_image("player_idle_0.png", (72, 90), PLAYER_COLORS[self.player_color_id])
         self.screen.blit(drone_spr, drone_spr.get_rect(center=(SCREEN_WIDTH // 2, int(drone_y))))
 
         # Caja de Instrucciones Arcade (Más grande, amplia y legible)
@@ -2295,16 +2350,30 @@ class CyberDroneGame:
 
         lines = [
             ("== FLIGHT & AERIAL COMBAT SYSTEMS ==", COLOR_GOLD),
-            ("Move & Turn:    Arrows or [W][A][S][D] (Fast & agile flight)", COLOR_WHITE),
-            ("Laser Fire:     [SPACE] or Left Click (Shoots in flight direction)", COLOR_WHITE),
-            ("Turn & Reverse: [A] or [LEFT] to turn around and fire backward", COLOR_CYAN),
+            ("Keys are read by control_node: keep its CONTROL PAD window focused", COLOR_GREEN),
+            ("Move & Turn:    Arrow keys (Fast & agile flight)", COLOR_WHITE),
+            ("Laser Fire:     [SPACE] forward  |  [Q] backward", COLOR_WHITE),
             ("Mega Beam [E]:  Hold [E] for 1 sec to charge up (-45 Energy)", COLOR_PURPLE_LIGHT),
-            ("Turbo Dash:     [SHIFT] or Right Click for quick evasion (-20 Energy)", COLOR_CYAN),
+            ("Turbo Dash:     [SHIFT] for quick evasion (-20 Energy)", COLOR_CYAN),
             ("Pickups:        BLUE Canisters = Energy  |  GREEN = Health Repair", COLOR_GREEN),
         ]
         for idx, (txt, col) in enumerate(lines):
             s = self.render_fitted_text(self.font_small, txt, col, max_width=ctrl_box.w - 44)
             self.screen.blit(s, (ctrl_box.x + 24, ctrl_box.y + 12 + idx * 34))
+
+        # --- PLAYER GREETING (data received through /user_information) ---
+        if self.player_info:
+            hello_txt = f"HELLO, {self.player_info['name'].upper()}!"
+            hello_sub = f"Pilot {self.player_info['username']} - age {self.player_info['age']} - user data received"
+            hello_col = COLOR_GOLD
+        else:
+            hello_txt = "WAITING FOR PLAYER DATA..."
+            hello_sub = "Fill in name, username and age in the info_user_node terminal"
+            hello_col = COLOR_ORANGE
+        hello_surf = self.render_fitted_text(self.font_large, hello_txt, hello_col, max_width=1000)
+        self.screen.blit(hello_surf, hello_surf.get_rect(center=(SCREEN_WIDTH // 2, 535)))
+        hello_sub_surf = self.render_fitted_text(self.font_small, hello_sub, COLOR_WHITE, max_width=1000)
+        self.screen.blit(hello_sub_surf, hello_sub_surf.get_rect(center=(SCREEN_WIDTH // 2, 590)))
 
         # --- COMPACT INTERACTIVE DIFFICULTY SELECTOR (Más grande y legible) ---
         diff_cfg = self.get_difficulty_config()
@@ -2355,7 +2424,7 @@ class CyberDroneGame:
         desc_surf = self.render_fitted_text(self.font_small, diff_cfg["description"], COLOR_WHITE, max_width=diff_box.w - 40)
         self.screen.blit(desc_surf, desc_surf.get_rect(center=(SCREEN_WIDTH // 2, diff_box.y + 110)))
 
-        hint_nav = self.render_fitted_text(self.font_small, f"[<-]/[->] or [A]/[D] DIFFICULTY   |   SCORE: x{diff_cfg['score_mult']:.2f}   |   [F11] FULLSCREEN", diff_cfg["color"], max_width=diff_box.w - 40)
+        hint_nav = self.render_fitted_text(self.font_small, f"[<-]/[->] or service /difficulty (easy, medium, hard)   |   SCORE: x{diff_cfg['score_mult']:.2f}   |   [F11] FULLSCREEN", diff_cfg["color"], max_width=diff_box.w - 40)
         self.screen.blit(hint_nav, hint_nav.get_rect(center=(SCREEN_WIDTH // 2, diff_box.y + 145)))
 
         # Mission Launch Prompt (Botón grande)
@@ -2364,7 +2433,8 @@ class CyberDroneGame:
             prompt_btn = pygame.Rect(SCREEN_WIDTH // 2 - 340, prompt_y, 680, 58)
             pygame.draw.rect(self.screen, (10, 16, 28), prompt_btn, border_radius=10)
             pygame.draw.rect(self.screen, COLOR_GOLD, prompt_btn, 3, border_radius=10)
-            prompt_txt = self.render_fitted_text(self.font_mid, f">> LAUNCH MISSION [{diff_cfg['name']}] <<", COLOR_GOLD, max_width=prompt_btn.w - 40)
+            launch_txt = f">> [ENTER] LAUNCH MISSION [{diff_cfg['name']}] <<" if self.can_start else ">> WAITING FOR PLAYER <<"
+            prompt_txt = self.render_fitted_text(self.font_mid, launch_txt, COLOR_GOLD, max_width=prompt_btn.w - 40)
             self.screen.blit(prompt_txt, prompt_txt.get_rect(center=prompt_btn.center))
 
     def draw_level_clear(self):
@@ -2407,10 +2477,19 @@ class CyberDroneGame:
         self.screen.blit(s3, (res_rect.x + 35, res_rect.y + 128))
         self.screen.blit(s4, (res_rect.x + 35, res_rect.y + 162))
 
-        prompt1 = self.font_mid.render("[R] or [ENTER] - RETRY MISSION", True, COLOR_GREEN)
-        prompt2 = self.font_small.render("[ESC] - RETURN TO MAIN MENU", True, (180, 180, 180))
-        self.screen.blit(prompt1, ((SCREEN_WIDTH - prompt1.get_width()) // 2, 475))
-        self.screen.blit(prompt2, ((SCREEN_WIDTH - prompt2.get_width()) // 2, 525))
+        self.draw_final_footer(475)
+
+    def draw_final_footer(self, y):
+        """Player data and publication status shared by the game over and victory screens."""
+        if self.player_info:
+            who = f"Username: {self.player_info['username']} - Age: {self.player_info['age']}"
+            who_surf = self.render_fitted_text(self.font_mid, who, COLOR_WHITE, max_width=1000)
+            self.screen.blit(who_surf, ((SCREEN_WIDTH - who_surf.get_width()) // 2, y))
+        status = "Result published on /result_information" if self.result_published else "Publishing result..."
+        status_surf = self.font_small.render(status, True, COLOR_CYAN)
+        self.screen.blit(status_surf, ((SCREEN_WIDTH - status_surf.get_width()) // 2, y + 44))
+        prompt = self.font_mid.render("[ENTER] - BACK TO WELCOME SCREEN", True, COLOR_GREEN)
+        self.screen.blit(prompt, ((SCREEN_WIDTH - prompt.get_width()) // 2, y + 84))
 
     def draw_victory(self):
         overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
@@ -2437,11 +2516,4 @@ class CyberDroneGame:
         self.screen.blit(s2, (res_rect.x + 40, res_rect.y + 70))
         self.screen.blit(s3, (res_rect.x + 40, res_rect.y + 105))
 
-        prompt1 = self.font_mid.render("[R] or [ENTER] - PLAY AGAIN", True, COLOR_GREEN)
-        prompt2 = self.font_small.render("[ESC] - QUIT TO MAIN MENU", True, (180, 180, 180))
-        self.screen.blit(prompt1, ((SCREEN_WIDTH - prompt1.get_width()) // 2, 470))
-        self.screen.blit(prompt2, ((SCREEN_WIDTH - prompt2.get_width()) // 2, 520))
-
-if __name__ == "__main__":
-    game = CyberDroneGame()
-    game.run()
+        self.draw_final_footer(470)

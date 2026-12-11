@@ -4,7 +4,6 @@ import numpy as np
 from collections import deque
 
 CACHE_DIR = "assets_cache"
-os.makedirs(CACHE_DIR, exist_ok=True)
 
 def smart_clean_sprite(crop_img, bg_rgb=(64, 73, 76), bg_tol=26, grid_tol=32):
     rgba = crop_img.convert('RGBA')
@@ -103,6 +102,7 @@ def clean_large_boss(crop_img):
     return res
 
 def extract_all():
+    os.makedirs(CACHE_DIR, exist_ok=True)
     print("Extracting and preparing sprites...")
     
     # --- Sheet: Player & Helicopter Boss ---
