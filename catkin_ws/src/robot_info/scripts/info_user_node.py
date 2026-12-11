@@ -2,12 +2,14 @@
 """info_user_node: asks the player for their data in the terminal and publishes it.
 
 Publishes: /user_information (robotinfo_msgs/GameUserMsg), latched.
+Client of: /difficulty (robotinfo_msgs/SetGameDifficulty), to pick easy, medium or hard.
 """
 
 import re
 
 import rospy
 from robotinfo_msgs.msg import GameUserMsg
+from robotinfo_msgs.srv import SetGameDifficulty
 
 
 class InfoUserNode:
@@ -19,6 +21,8 @@ class InfoUserNode:
         self.name = ""
         self.username = ""
         self.age = 0
+        self.difficulty = ""  # "" = keep the one selected in the game
+        self.difficulty_client = rospy.ServiceProxy("/difficulty", SetGameDifficulty)
         rospy.loginfo("info_user_node started.")
 
     # --- validation: each function returns the clean value or raises ValueError ---
@@ -46,6 +50,13 @@ class InfoUserNode:
             raise ValueError("the age must be between 3 and 120")
         return age
 
+    @staticmethod
+    def _valid_difficulty(text):
+        text = text.strip().lower()
+        if text not in ("", "easy", "medium", "hard"):
+            raise ValueError("write easy, medium or hard, or leave it empty")
+        return text
+
     def _ask(self, prompt, validate):
         """Repeat the question until the answer passes its validation."""
         while not rospy.is_shutdown():
@@ -64,6 +75,7 @@ class InfoUserNode:
         self.name = self._ask("Full name: ", self._valid_name)
         self.username = self._ask("Username: ", self._valid_username)
         self.age = self._ask("Age: ", self._valid_age)
+        self.difficulty = self._ask("Difficulty (easy / medium / hard, Enter to keep): ", self._valid_difficulty)
         rospy.loginfo("User information stored: name='%s', username='%s', age=%d",
                       self.name, self.username, self.age)
 
@@ -72,8 +84,24 @@ class InfoUserNode:
         self.publisher.publish(message)
         rospy.loginfo("User information published on /user_information.")
 
+    def request_difficulty(self):
+        """Call the /difficulty service of game_node with the level the player chose."""
+        if not self.difficulty:
+            return
+        try:
+            self.difficulty_client.wait_for_service(timeout=5.0)
+            response = self.difficulty_client(change_difficulty=self.difficulty)
+        except (rospy.ServiceException, rospy.ROSException) as error:
+            rospy.logerr("Call to /difficulty failed (is game_node running?): %s", error)
+            return
+        if response.success:
+            rospy.loginfo("Difficulty set to '%s'.", self.difficulty)
+        else:
+            rospy.logwarn("game_node rejected the difficulty change: the game is not in phase1.")
+
     def run(self):
         self.request_user_information()
+        self.request_difficulty()
         self.publish_user_information()
         rospy.loginfo("Keeping the node alive so the latched message stays available. Ctrl+C to exit.")
         rospy.spin()
