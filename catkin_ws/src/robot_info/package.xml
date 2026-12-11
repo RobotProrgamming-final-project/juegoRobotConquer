@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>robot_info</name>
+  <version>1.0.0</version>
+  <description>Cyber Drone: Overdrive played through ROS1 nodes (info_user_node, game_node, control_node, result_game_node).</description>
+  <maintainer email="user@todo.todo">luk4sk4</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>rospy</depend>
+  <depend>std_msgs</depend>
+  <depend>robotinfo_msgs</depend>
+  <exec_depend>rospack</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
+  <!-- pygame 2 is needed (pip3 install pygame): the apt package on Ubuntu 20.04 is 1.9 -->
+</package>
