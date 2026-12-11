@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<!-- Starts the complete game in ROS1: roslaunch robot_info robot_info.launch -->
+<launch>
+  <!-- 1 = red, 2 = purple, 3 = blue -->
+  <arg name="player_color" default="2"/>
+  <!-- info_user_node reads from the keyboard, so it gets a terminal of its own.
+       Use terminal_prefix:="" to read from the terminal where roslaunch runs. -->
+  <arg name="terminal_prefix" default="xterm -fa Monospace -fs 12 -e"/>
+
+  <node pkg="robot_info" type="game_node.py" name="game_node" output="screen" required="true">
+    <param name="user_name" type="str" value=""/>
+    <param name="change_player_color" type="int" value="$(arg player_color)"/>
+    <param name="screen_param" type="str" value="phase1"/>
+  </node>
+
+  <node pkg="robot_info" type="control_node.py" name="control_node" output="screen"/>
+
+  <node pkg="robot_info" type="result_game_node.py" name="result_game_node" output="screen"/>
+
+  <node pkg="robot_info" type="info_user_node.py" name="info_user_node" output="screen"
+        launch-prefix="$(arg terminal_prefix)"/>
+</launch>
