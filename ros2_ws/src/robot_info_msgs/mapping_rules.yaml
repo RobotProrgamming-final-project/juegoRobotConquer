@@ -1,0 +1,7 @@
+# ros1_bridge pairs interfaces by package name and interface name. Our ROS1 package
+# is robotinfo_msgs and the ROS2 one is robot_info_msgs, so the pairing is declared
+# here. Messages, services and fields have the same names on both sides, so this
+# single package-level rule covers GameUserMsg, GetUserScore and SetGameDifficulty.
+-
+  ros1_package_name: 'robotinfo_msgs'
+  ros2_package_name: 'robot_info_msgs'
