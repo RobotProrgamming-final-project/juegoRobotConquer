@@ -186,6 +186,9 @@ class GameNode:
         """One frame: window events, input and drawing. Returns False if the node must stop."""
         if rospy.is_shutdown() or not self.game.poll_window():
             return False
+        if self.game.last_screenshot:
+            rospy.loginfo("Screenshot saved: %s", self.game.last_screenshot)
+            self.game.last_screenshot = None
         self.apply_new_user()
         self.apply_pending_difficulty()
         self.check_color_parameter()

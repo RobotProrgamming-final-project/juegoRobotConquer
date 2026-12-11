@@ -10,6 +10,7 @@ working directory, so the caller must chdir into the assets folder first.
 """
 
 import os
+import time
 import math
 import random
 import pygame
@@ -1573,6 +1574,9 @@ class CyberDroneGame:
         self.score = 0
         self.high_score = 50000
         self.quit_requested = False
+        self.screenshot_dir = "~/cyber_drone_screenshots"
+        self.screenshot_count = 0
+        self.last_screenshot = None    # game_node logs it and clears it
 
         # Filled in by game_node
         self.can_start = True          # False while the player data has not arrived
@@ -1699,9 +1703,22 @@ class CyberDroneGame:
                 self.quit_requested = True
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
                 self.toggle_fullscreen()
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_F12:
+                self.save_screenshot()
             elif event.type == pygame.VIDEORESIZE and not self.is_fullscreen:
                 self.window_size = (max(320, event.w), max(180, event.h))
         return not self.quit_requested
+
+    def save_screenshot(self):
+        """F12: save the current frame as a PNG. Returns the path of the file."""
+        folder = os.path.expanduser(self.screenshot_dir)
+        os.makedirs(folder, exist_ok=True)
+        self.screenshot_count += 1
+        path = os.path.join(folder, "cyber_drone_%s_%03d.png" % (
+            time.strftime("%Y%m%d_%H%M%S"), self.screenshot_count))
+        pygame.image.save(self.screen, path)
+        self.last_screenshot = path
+        return path
 
     def set_difficulty(self, name):
         """Select a difficulty by name ("EASY", "MEDIUM", "HARD"...). Returns True if it exists."""
@@ -1789,10 +1806,19 @@ class CyberDroneGame:
     def present(self):
         """Scale the 1920x1080 canvas to the real window and wait for the next frame."""
         self.screen.blit(self.scanlines, (0, 0))
-        if self.window.get_size() == (SCREEN_WIDTH, SCREEN_HEIGHT):
+        win_w, win_h = self.window.get_size()
+        if (win_w, win_h) == (SCREEN_WIDTH, SCREEN_HEIGHT):
             self.window.blit(self.screen, (0, 0))
         else:
-            pygame.transform.scale(self.screen, self.window.get_size(), self.window)
+            # Keep the 16:9 shape: black bars instead of a stretched picture
+            factor = min(win_w / SCREEN_WIDTH, win_h / SCREEN_HEIGHT)
+            size = (max(1, int(SCREEN_WIDTH * factor)), max(1, int(SCREEN_HEIGHT * factor)))
+            if size == (win_w, win_h):
+                pygame.transform.scale(self.screen, size, self.window)
+            else:
+                self.window.fill((0, 0, 0))
+                self.window.blit(pygame.transform.scale(self.screen, size),
+                                 ((win_w - size[0]) // 2, (win_h - size[1]) // 2))
         pygame.display.flip()
         # Control suave de fotogramas por segundo (Smooth FPS Control con pygame.time.Clock)
         self.dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
@@ -1839,8 +1865,8 @@ class CyberDroneGame:
         self.update_ambient()
 
         # Actualizar Jugador (Fin si HP llega a 0)
-        is_dead = self.player.update(keys, mouse_pressed, self.projectiles, self.audio, self.particles)
-        if is_dead:
+        self.player.update(keys, mouse_pressed, self.projectiles, self.audio, self.particles)
+        if not self.player.alive:
             if self.score > self.high_score:
                 self.high_score = self.score
             self.state = "GAME_OVER"
