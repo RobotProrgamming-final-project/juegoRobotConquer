@@ -11,6 +11,10 @@ The original single-script game lives on the `game` branch.
 Robot Programming — final assignment, part I (publishers, subscribers, custom
 message) and part II (services, parameters, launcher, ROS2 bridge).
 
+| Phase 1 · Welcome | Phase 2 · Game | Phase 3 · Final |
+| :---: | :---: | :---: |
+| ![Welcome screen greeting the player](docs/img/phase1_welcome.png) | ![The drone, tinted red, in stage 1](docs/img/phase2_game.png) | ![Final screen with score and player data](docs/img/phase3_final.png) |
+
 ## Contents
 
 - [What is in the repository](#what-is-in-the-repository)
@@ -23,6 +27,7 @@ message) and part II (services, parameters, launcher, ROS2 bridge).
 - [Parameters](#parameters)
 - [ROS2: bridge, listener node and rosbag](#ros2-bridge-listener-node-and-rosbag)
 - [Extra: bridging the custom message and services](#extra-bridging-the-custom-message-and-services)
+- [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
 
 ## What is in the repository
@@ -36,13 +41,14 @@ catkin_ws/src/                      ROS1 (Noetic) workspace sources
 │   │   └── extract_assets.py       cuts the sprites out of the sheets on first run
 │   ├── assets/                     backgrounds, sprite sheets, music and sounds
 │   ├── launch/robot_info.launch    starts the complete game
+│   ├── test/                       engine tests and the ROS integration test
 │   ├── setup.py, CMakeLists.txt, package.xml
 └── robotinfo_msgs/                 custom interfaces
     ├── msg/GameUserMsg.msg
     └── srv/GetUserScore.srv, SetGameDifficulty.srv
 
 ros2_ws/                            ROS2 (Foxy) workspace
-├── src/robot_info2/                listener node robot_info2_node.py
+├── src/robot_info2/                listener node robot_info2_node.py and its launch file
 ├── src/robot_info_msgs/            ROS2 copy of the interfaces (extra)
 └── bags/robot_info2.bag/           rosbag2 recording of /keyboard_control
 ```
@@ -130,7 +136,8 @@ are latched, so a node that starts late still receives the last message.
 | `ENTER` | `START` | Start the game / accept in menus / leave the final screen |
 | `P` | `PAUSE` | Pause and resume |
 
-`F11` in the game window toggles full screen. Energy does not recharge by itself:
+In the game window, `F11` toggles full screen and `F12` saves a screenshot in
+`~/cyber_drone_screenshots`. Energy does not recharge by itself:
 pick up the blue canisters (green ones repair health).
 
 ## How the nodes talk to each other
@@ -271,9 +278,16 @@ source /opt/ros/foxy/setup.bash
 ros2 bag record -o robot_info2.bag /keyboard_control
 ```
 
+Terminals B and C can be replaced by one launch file:
+
+```bash
+ros2 launch robot_info2 robot_info2.launch.py record:=true
+```
+
 `dynamic_bridge` only bridges a topic when there is a publisher on one side and a
 subscriber on the other, so start the listener (or the recording) and press some keys.
-In ROS2 a bag is a folder; the recorded one is in `ros2_ws/bags/robot_info2.bag/`:
+In ROS2 a bag is a folder; the recorded one is in `ros2_ws/bags/robot_info2.bag/`
+(a whole game: 1533 commands in 28 seconds):
 
 ```bash
 ros2 bag info ros2_ws/bags/robot_info2.bag
@@ -332,6 +346,20 @@ ros2 service call /user_score robot_info_msgs/srv/GetUserScore "{username: 'luk4
 
 The player data published in ROS1 appears in ROS2, and the two services of
 `game_node` (ROS1) answer calls made from ROS2.
+
+## Tests
+
+```bash
+# Game engine and input validation, no ROS master and no window needed
+cd catkin_ws/src/robot_info
+python3 -m pytest test/test_engine.py
+
+# The whole ROS1 graph without windows: phases, services, parameters and result
+rosrun robot_info ros_integration_test.sh
+```
+
+The integration test starts its own `roscore`, registers a player, plays through
+`/keyboard_control` until the drone is destroyed and prints one line per check.
 
 ## Troubleshooting
 
