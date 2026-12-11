@@ -54,7 +54,7 @@ class GameNode:
         self.pending_difficulty = None  # level requested through /difficulty
 
         self.user = None              # player data in use
-        self.phase = None
+        self.phase = "phase1"         # the node is born on the welcome screen
         self.scores = {}              # username -> last final score
         self.frame_count = 0
 
